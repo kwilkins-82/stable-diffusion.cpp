@@ -144,40 +144,28 @@ namespace SD_CUDA_NAMESPACE {
             const float* __restrict__ col_scale,
             const float* __restrict__ bias,
             float* __restrict__ C,
-            int M,
-            int N,
-            int K,
+            int M, int N, int K,
             int has_bias) {
             const int tid   = int(threadIdx.x);
             const int wave  = tid / 32, lane = tid % 32;
             const int wm    = wave / 4, wn = wave % 4;
             const int half  = lane / 16, r = lane % 16;
             const int m0    = int(blockIdx.y) * 64, n0 = int(blockIdx.x) * 64;
-            const int kb    = K / 2, groups = K / 256, blocks = K / 64;
-
-            __shared__ uint64_t A_lds[2][4][64];
-            __shared__ uint64_t B_lds[2][4][64];
-
+            const int kb    = K / 2, groups = K / 256, blocks = K / 128;
+            __shared__ uint64_t A_lds[2][8][64];
+            __shared__ uint64_t B_lds[2][8][64];
             auto load_block = [&](int buf, int blk) {
-                if (tid < 128) {
-                    const int chunk = tid / 32, idx = tid % 32;
-                    const size_t off = size_t(blk * 32 + chunk * 8);
-                    const uint8_t* ap0 = A + size_t(m0 + idx) * kb + off;
-                    const uint8_t* ap1 = A + size_t(m0 + idx + 32) * kb + off;
-                    const uint8_t* bp0 = B + size_t(n0 + idx) * kb + off;
-                    const uint8_t* bp1 = B + size_t(n0 + idx + 32) * kb + off;
-                    A_lds[buf][chunk][idx]      = (m0 + idx < M) ? *reinterpret_cast<const uint64_t*>(ap0) : 0;
-                    A_lds[buf][chunk][idx + 32] = (m0 + idx + 32 < M) ? *reinterpret_cast<const uint64_t*>(ap1) : 0;
-                    B_lds[buf][chunk][idx]      = (n0 + idx < N) ? *reinterpret_cast<const uint64_t*>(bp0) : 0;
-                    B_lds[buf][chunk][idx + 32] = (n0 + idx + 32 < N) ? *reinterpret_cast<const uint64_t*>(bp1) : 0;
-                }
+                const int chunk = tid / 64, idx = tid % 64;
+                const size_t off = size_t(blk * 64 + chunk * 8);
+                const uint8_t* ap = A + size_t(m0 + idx) * kb + off;
+                const uint8_t* bp = B + size_t(n0 + idx) * kb + off;
+                A_lds[buf][chunk][idx] = (m0 + idx < M) ? *reinterpret_cast<const uint64_t*>(ap) : 0;
+                B_lds[buf][chunk][idx] = (n0 + idx < N) ? *reinterpret_cast<const uint64_t*>(bp) : 0;
             };
-
             float sum[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) sum[j] = 0.f;
             int32x8_t c = {0, 0, 0, 0, 0, 0, 0, 0};
-
             load_block(0, 0);
             __syncthreads();
             for (int blk = 0; blk < blocks; ++blk) {
@@ -185,15 +173,15 @@ namespace SD_CUDA_NAMESPACE {
                 if (blk + 1 < blocks) load_block(cur ^ 1, blk + 1);
                 const int arow = wm * 16 + r, bcol = wn * 16 + r;
 #pragma unroll
-                for (int chunk = 0; chunk < 4; ++chunk) {
+                for (int chunk = 0; chunk < 8; ++chunk) {
                     const uint64_t aw = A_lds[cur][chunk][arow], bw = B_lds[cur][chunk][bcol];
                     int32x2_t a, b;
                     a[0] = (int)(uint32_t)aw; a[1] = (int)(uint32_t)(aw >> 32);
                     b[0] = (int)(uint32_t)bw; b[1] = (int)(uint32_t)(bw >> 32);
                     c = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a, true, b, c, false);
                 }
-                if ((blk & 3) == 3) {
-                    const int g = blk / 4;
+                if ((blk & 1) == 1) {
+                    const int g = blk / 2;
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         const int m = m0 + wm * 16 + 2 * j + half;
@@ -211,6 +199,7 @@ namespace SD_CUDA_NAMESPACE {
                 if (m < M && n < N) C[size_t(m) * N + n] = sum[j] + (has_bias ? bias[n] : 0.f);
             }
         }
+
 
         static bool quantize_supports(ggml_backend_dev_t device, const ggml_tensor* node, void*) {
             int group;
