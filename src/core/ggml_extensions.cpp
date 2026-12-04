@@ -544,6 +544,149 @@ bool sd_ggml_w4_describe(const ggml_tensor* node, SDW4Operation* op) {
     return true;
 }
 
+// Packed int4 activations: `padded` rows of k/2 bytes, followed by one float
+// scale per (row, 256-K group). The float area is rounded up to whole rows.
+static bool i4_packed_layout(int64_t k, int64_t rows, int64_t* padded, int64_t* scale_rows, int64_t* height) {
+    if (k <= 0 || k % 256 || (k / 2) % 4 || rows <= 0 || rows > i8_size_limit / 4)
+        return false;
+    const int64_t p      = (rows + 3) / 4 * 4;
+    const int64_t groups = k / 256;
+    if (rows > i8_size_limit / (groups * 4))
+        return false;
+    const int64_t per_row     = k / 2;
+    const int64_t scale_bytes = rows * groups * 4;
+    const int64_t sr          = (scale_bytes + per_row - 1) / per_row;
+    if (p > i8_size_limit / per_row || sr > i8_size_limit / per_row - p)
+        return false;
+    *padded     = p;
+    *scale_rows = sr;
+    *height     = p + sr;
+    return true;
+}
+
+static bool convrot_i4_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* output) {
+    int32_t group;
+    std::memcpy(&group, attributes, sizeof(group));
+    if (count != 1 || !inputs[0] || inputs[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(inputs[0]) ||
+        group != 256 || !sd_ggml_valid_convrot_group(group) || inputs[0]->ne[0] <= 0)
+        return false;
+    const int64_t k = inputs[0]->ne[0], rows = ggml_nrows(inputs[0]);
+    int64_t padded, scale_rows, height;
+    if (!i4_packed_layout(k, rows, &padded, &scale_rows, &height))
+        return false;
+    output->type  = GGML_TYPE_I8;
+    output->ne[0] = k / 2;
+    output->ne[1] = height;
+    output->ne[2] = output->ne[3] = 1;
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_convrot_i4_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.quantize_i4_convrot.v1", sizeof(int32_t), convrot_i4_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_convrot_i4_describe(const ggml_tensor* node, int* group) {
+    if (!node || !node->src[0] || !ggml_is_contiguous(node))
+        return false;
+    if (ggml_ext_op_get(node) != sd_ggml_convrot_i4_op())
+        return false;
+    int32_t g;
+    std::memcpy(&g, ggml_ext_op_attributes(node), sizeof(g));
+    *group = g;
+    ggml_ext_tensor_desc output;
+    return convrot_i4_infer(node->src, 1, &g, &output) && output.type == node->type &&
+           !std::memcmp(output.ne, node->ne, sizeof(output.ne));
+}
+
+bool sd_ggml_convrot_i4_params(const ggml_tensor* node, int64_t* k, int64_t* rows, int64_t* padded, int64_t* groups) {
+    int group;
+    if (!sd_ggml_convrot_i4_describe(node, &group) || group != 256)
+        return false;
+    const int64_t kk = node->src[0]->ne[0], rr = ggml_nrows(node->src[0]);
+    int64_t p, sr, h;
+    if (!i4_packed_layout(kk, rr, &p, &sr, &h))
+        return false;
+    *k      = kk;
+    *rows   = rr;
+    *padded = p;
+    *groups = kk / 256;
+    return true;
+}
+
+static bool w4a4_i4_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (!attributes || count < 3)
+        return false;
+    SDW4A4IAttributes attr;
+    std::memcpy(&attr, attributes, sizeof(attr));
+    if ((attr.has_bias != 0 && attr.has_bias != 1) || count != 3 + attr.has_bias ||
+        attr.group != 256 || !sd_ggml_valid_convrot_group(attr.group))
+        return false;
+    for (int i = 0; i < count; ++i)
+        if (!inputs[i] || !ggml_is_contiguous(inputs[i]))
+            return false;
+    const auto* w = inputs[0];
+    const auto* x = inputs[1];
+    if (w->type != GGML_TYPE_I8 || w->ne[0] <= 0 || w->ne[0] > i8_size_limit / 2 ||
+        w->ne[1] <= 0 || w->ne[2] != 1 || w->ne[3] != 1)
+        return false;
+    const int64_t k = 2 * w->ne[0], n = w->ne[1];
+    int64_t rows = 1;
+    for (auto dim : attr.shape) {
+        if (dim <= 0 || dim > i8_size_limit / rows)
+            return false;
+        rows *= dim;
+    }
+    int64_t padded, scale_rows, height;
+    if (!i4_packed_layout(k, rows, &padded, &scale_rows, &height))
+        return false;
+    if (x->type != GGML_TYPE_I8 || x->ne[0] != k / 2 || x->ne[1] != height || x->ne[2] != 1 || x->ne[3] != 1 ||
+        !scale_matches(inputs[2], n) ||
+        (attr.has_bias && !scale_matches(inputs[count - 1], n)))
+        return false;
+    out->type  = GGML_TYPE_F32;
+    out->ne[0] = n;
+    std::memcpy(out->ne + 1, attr.shape, sizeof(attr.shape));
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_w4a4_i4_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.linear_w4a4_i4_convrot.v1", sizeof(SDW4A4IAttributes), w4a4_i4_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_w4a4_i4_describe(const ggml_tensor* node, SDW4A4IOperation* op) {
+    if (!node || ggml_ext_op_get(node) != sd_ggml_w4a4_i4_op() || !ggml_is_contiguous(node))
+        return false;
+    SDW4A4IAttributes attr;
+    std::memcpy(&attr, ggml_ext_op_attributes(node), sizeof(attr));
+    const int count = 3 + (attr.has_bias != 0);
+    ggml_ext_tensor_desc out;
+    if (!w4a4_i4_infer(node->src, count, &attr, &out) || node->type != out.type ||
+        std::memcmp(node->ne, out.ne, sizeof(out.ne)))
+        return false;
+    int64_t rows = 1;
+    for (auto dim : attr.shape)
+        rows *= dim;
+    const int64_t k = 2 * node->src[0]->ne[0];
+    int64_t padded, scale_rows, height;
+    if (!i4_packed_layout(k, rows, &padded, &scale_rows, &height))
+        return false;
+    *op = {node->src[0], node->src[1], node->src[2], attr.has_bias ? node->src[3] : nullptr,
+           256, int(padded), int(k / 256), k, node->src[0]->ne[1], rows};
+    return true;
+}
+
 static bool sage_attn_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
     if (count != 3 || !attributes)
         return false;

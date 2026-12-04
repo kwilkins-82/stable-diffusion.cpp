@@ -154,6 +154,31 @@ ggml_ext_op_t sd_ggml_w4_op();
 
 bool sd_ggml_w4_describe(const ggml_tensor* node, SDW4Operation* operation);
 
+// Experimental true-W4A4: int4 activations with per-256-K-group MSE scales.
+ggml_ext_op_t sd_ggml_convrot_i4_op();
+bool sd_ggml_convrot_i4_describe(const ggml_tensor* node, int* group);
+bool sd_ggml_convrot_i4_params(const ggml_tensor* node, int64_t* k, int64_t* rows, int64_t* padded, int64_t* groups);
+
+struct SDW4A4IAttributes {
+    int64_t shape[3];
+    int32_t has_bias;
+    int32_t group;
+};
+
+struct SDW4A4IOperation {
+    const ggml_tensor* weight;
+    const ggml_tensor* input;
+    const ggml_tensor* weight_scale;
+    const ggml_tensor* bias;
+    int group;
+    int padded;
+    int groups;
+    int64_t k, n, rows;
+};
+
+ggml_ext_op_t sd_ggml_w4a4_i4_op();
+bool sd_ggml_w4a4_i4_describe(const ggml_tensor* node, SDW4A4IOperation* operation);
+
 enum ggml_sage_attn_mode {
     GGML_SAGE_ATTN_AUTO = 0,
     GGML_SAGE_ATTN_2,

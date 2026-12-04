@@ -2,7 +2,7 @@ cmake_policy(SET CMP0079 NEW)
 
 function(sd_cuda_sources VENDOR LANGUAGE)
     set(SOURCES)
-    set(OPERATORS rope int8 requantize i8_lora_merge w4 convrot affine modulate bf16 rms_affine vae_pad vae_frame_norm registration)
+    set(OPERATORS rope int8 requantize i8_lora_merge w4 w4a4_i4 convrot affine modulate bf16 rms_affine vae_pad vae_frame_norm registration)
     if(NOT VENDOR STREQUAL "musa")
         list(APPEND OPERATORS swiglu_f16)
     endif()
@@ -62,6 +62,8 @@ if(SD_HIPBLAS)
     endif()
     target_sources(${SD_CUDA_TARGET} PRIVATE hip_attention.cu)
     set_source_files_properties(${SD_CUDA_SOURCES} PROPERTIES COMPILE_OPTIONS "-ffast-math")
+    # The int4 WMMA GEMM requires wave32; keep the generated HIP file wave32.
+    set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/w4a4_i4_hip.cu" PROPERTIES COMPILE_OPTIONS "-ffast-math;-mno-wavefrontsize64")
     # Keep the GroupNorm reductions and SiLU division consistent with ggml-hip.
     set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/vae_frame_norm_hip.cu" PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
     # LoRA merging must detect NaNs and infinities before requantization.

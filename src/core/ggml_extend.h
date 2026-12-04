@@ -218,6 +218,8 @@ ggml_tensor* ggml_ext_mul_mat_i8_tensorwise(GGMLRunnerContext* runner_ctx,
 
 ggml_tensor* ggml_ext_quantize_i8_convrot(GGMLRunnerContext* runner_ctx, ggml_tensor* input, int group_size);
 
+ggml_tensor* ggml_ext_quantize_i4_convrot(GGMLRunnerContext* runner_ctx, ggml_tensor* input, int group_size);
+
 // Q/K: contiguous F32 [D, tokens, heads, batch], V: contiguous F16 in the same layout.
 // Output: F32 [D, query heads, query tokens, batch]. CUDA-only, unmasked inference.
 ggml_tensor* ggml_ext_sage_attn(GGMLRunnerContext* runner_ctx,
@@ -287,6 +289,16 @@ ggml_tensor* ggml_ext_linear_w4_convrot(GGMLRunnerContext* runner_ctx,
                                         float scale,
                                         ggml_tensor* codebook = nullptr,
                                         ggml_tensor* s_rel    = nullptr);
+
+ggml_tensor* ggml_ext_linear_w4a4_i4_convrot(GGMLRunnerContext* runner_ctx,
+                                             ggml_tensor* x,
+                                             ggml_tensor* w,
+                                             ggml_tensor* ws,
+                                             ggml_tensor* bias,
+                                             int group,
+                                             float scale,
+                                             ggml_tensor* codebook = nullptr,
+                                             ggml_tensor* s_rel    = nullptr);
 #endif
 
 ggml_tensor* ggml_ext_conv_2d_grouped(GGMLRunnerContext* runner_ctx,

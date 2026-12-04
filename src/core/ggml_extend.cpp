@@ -1,6 +1,7 @@
 #include "core/ggml_extend.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -947,6 +948,21 @@ ggml_tensor* ggml_ext_quantize_i8_convrot(GGMLRunnerContext* runner_ctx, ggml_te
     return result;
 }
 
+ggml_tensor* ggml_ext_quantize_i4_convrot(GGMLRunnerContext* runner_ctx, ggml_tensor* x, int group) {
+    auto ctx       = runner_ctx->ggml_ctx;
+    const auto key = std::make_pair(x, group);
+    auto cached    = runner_ctx->int4_convrot_cache.find(key);
+    if (cached != runner_ctx->int4_convrot_cache.end()) {
+        return cached->second;
+    }
+    int32_t attr = group;
+    auto result  = ggml_ext_op_create(ctx, sd_ggml_convrot_i4_op(), &x, 1, &attr);
+    if (result) {
+        runner_ctx->int4_convrot_cache.emplace(key, result);
+    }
+    return result;
+}
+
 ggml_tensor* ggml_ext_sage_attn(GGMLRunnerContext* runner_ctx,
                                 ggml_tensor* q,
                                 ggml_tensor* k,
@@ -1187,6 +1203,14 @@ ggml_tensor* ggml_ext_linear_w4_convrot(GGMLRunnerContext* runner_ctx,
                                         float scale,
                                         ggml_tensor* codebook,
                                         ggml_tensor* s_rel) {
+    // Experimental true-W4A4: int4 activations with per-256-K-group scales.
+    static const bool w4a4_i4 = [] {
+        const char* v = std::getenv("SD_W4A4_I4");
+        return v && std::atoi(v) != 0;
+    }();
+    if (w4a4_i4 && scale == 1.f && !codebook && x->type == GGML_TYPE_F32 && (group ? group : 1) == 256) {
+        return ggml_ext_linear_w4a4_i4_convrot(runner_ctx, x, w, ws, bias, group, scale, codebook, s_rel);
+    }
     auto ctx = runner_ctx->ggml_ctx;
     x        = ggml_ext_prepare_i8_input(runner_ctx, x);
     if (scale != 1.f) {
@@ -1208,6 +1232,40 @@ ggml_tensor* ggml_ext_linear_w4_convrot(GGMLRunnerContext* runner_ctx,
         ggml_tensor* inputs[] = {w, x, ws, fused_bias};
         out                   = ggml_ext_op_create(ctx, sd_ggml_w4_op(), inputs, fused_bias ? 4 : 3, &attr);
     }
+    GGML_ASSERT(out);
+    if (scale != 1.f) {
+        out = ggml_ext_scale(runner_ctx, out, 1.f / scale);
+        if (bias) {
+            out = ggml_add_inplace(ctx, out, bias);
+        }
+    }
+    return out;
+}
+
+ggml_tensor* ggml_ext_linear_w4a4_i4_convrot(GGMLRunnerContext* runner_ctx,
+                                             ggml_tensor* x,
+                                             ggml_tensor* w,
+                                             ggml_tensor* ws,
+                                             ggml_tensor* bias,
+                                             int group,
+                                             float scale,
+                                             ggml_tensor* codebook,
+                                             ggml_tensor* s_rel) {
+    GGML_UNUSED(group);
+    GGML_UNUSED(codebook);
+    GGML_UNUSED(s_rel);
+    auto ctx = runner_ctx->ggml_ctx;
+    x        = ggml_ext_prepare_i8_input(runner_ctx, x);
+    if (scale != 1.f) {
+        x = ggml_ext_scale(runner_ctx, x, scale);
+    }
+    // group is fixed at 256 for the int4 H256 rotation.
+    x                          = ggml_ext_quantize_i4_convrot(runner_ctx, x, 256);
+    ggml_tensor* fused_bias    = scale == 1.f ? bias : nullptr;
+    const auto* logical        = x->src[0];
+    SDW4A4IAttributes attr     = {{logical->ne[1], logical->ne[2], logical->ne[3]}, fused_bias ? 1 : 0, 256};
+    ggml_tensor* inputs[]      = {w, x, ws, fused_bias};
+    ggml_tensor* out           = ggml_ext_op_create(ctx, sd_ggml_w4a4_i4_op(), inputs, fused_bias ? 4 : 3, &attr);
     GGML_ASSERT(out);
     if (scale != 1.f) {
         out = ggml_ext_scale(runner_ctx, out, 1.f / scale);
